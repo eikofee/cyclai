@@ -127,19 +127,26 @@ fn near(p: &[f64; 2], lat: f64, lng: f64) -> bool {
     (p[0] - lat).abs() < MATCH_THRESHOLD_M / METERS_PER_DEG_LAT && crate::geo::haversine_m(p[0], p[1], lat, lng) < MATCH_THRESHOLD_M
 }
 
-fn match_segment(latlng: &[[f64; 2]], seg: &RefSegment) -> Option<(usize, usize)> {
-    let start_idx = latlng
-        .iter()
-        .position(|p| near(p, seg.start_lat, seg.start_lng))?;
-    let end_idx = latlng[start_idx..]
-        .iter()
-        .position(|p| near(p, seg.end_lat, seg.end_lng))
-        .map(|i| start_idx + i)?;
-    if end_idx > start_idx {
-        Some((start_idx, end_idx))
-    } else {
-        None
+/// Every pass over the segment, in order: each one starts at the first point
+/// near the segment start after the previous pass ended.
+fn match_segment(latlng: &[[f64; 2]], seg: &RefSegment) -> Vec<(usize, usize)> {
+    let mut passes = Vec::new();
+    let mut from = 0;
+    while from < latlng.len() {
+        let Some(start_idx) = latlng[from..].iter().position(|p| near(p, seg.start_lat, seg.start_lng)).map(|i| from + i) else {
+            break;
+        };
+        let Some(end_idx) = latlng[start_idx..].iter().position(|p| near(p, seg.end_lat, seg.end_lng)).map(|i| start_idx + i) else {
+            break;
+        };
+        if end_idx > start_idx {
+            passes.push((start_idx, end_idx));
+            from = end_idx + 1;
+        } else {
+            from = start_idx + 1;
+        }
     }
+    passes
 }
 
 fn mean(values: &[f64]) -> Option<f64> {
@@ -347,9 +354,7 @@ pub async fn run(pool: &SqlitePool) -> anyhow::Result<()> {
         let heartrate = f64_array(&parsed, "heartrate");
 
         for seg in candidates {
-            let Some((start_idx, end_idx)) = match_segment(&latlng, seg) else {
-                continue;
-            };
+            for (start_idx, end_idx) in match_segment(&latlng, seg) {
             let portion = extract_portion(
                 start_idx,
                 end_idx,
@@ -410,6 +415,7 @@ pub async fn run(pool: &SqlitePool) -> anyhow::Result<()> {
             .execute(&mut *tx)
             .await?;
             history.entry(seg.id).or_default().push(PastEffort { activity_id, duration_s, power_w: power });
+            }
         }
     }
 
@@ -461,7 +467,18 @@ mod tests {
             end_lng: 6.2010,
         };
         let m = match_segment(&latlng, &seg);
-        assert_eq!(m, Some((1, 3)));
+        assert_eq!(m, vec![(1, 3)]);
+    }
+
+    #[test]
+    fn every_pass_over_the_segment_is_matched() {
+        let latlng = vec![
+            [49.1000, 6.2000], [49.1005, 6.2005], [49.1010, 6.2010], // pass 1
+            [49.2, 6.3],                                             // away
+            [49.1000, 6.2000], [49.1005, 6.2005], [49.1010, 6.2010], // pass 2
+        ];
+        let seg = RefSegment { id: 1, start_lat: 49.1000, start_lng: 6.2000, end_lat: 49.1010, end_lng: 6.2010 };
+        assert_eq!(match_segment(&latlng, &seg), vec![(0, 2), (4, 6)]);
     }
 
     #[test]
@@ -474,7 +491,7 @@ mod tests {
             end_lat: 49.01,
             end_lng: 6.01,
         };
-        assert_eq!(match_segment(&latlng, &seg), None);
+        assert!(match_segment(&latlng, &seg).is_empty());
     }
 
     async fn test_pool() -> SqlitePool {
