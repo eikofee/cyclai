@@ -143,10 +143,57 @@ fn tools() -> Vec<Tool> {
             description: "Everything for the daily review in ONE call: profile & form, 14 days of load, last week's \
                           activities (planned_id, has_bilan), activities still without a bilan, calendar -7/+7 days \
                           (missed_sessions = past sessions never matched to a ride), proposals awaiting validation, \
-                          power bests, check-ins, availability, current coach note.",
+                          power bests, check-ins, availability, current coach note, coach journal (7 days), upcoming events \
+                          (120 days) and the FTP estimate with any pending FTP proposal.",
             scope: SCOPE_READ,
             route: Route::Get("/api/v1/briefing"),
             input: obj(json!({}), &[]),
+        },
+        Tool {
+            name: "sync_activities",
+            description: "Start a sync of the activity sources (new rides since the last sync) in the background; returns \
+                          at once with `started` (false if one was already running). Poll get_sync_status until \
+                          `running` is false, then re-read the briefing. Do it first when the athlete just rode.",
+            scope: SCOPE_PROPOSE,
+            route: Route::Post("/api/v1/sync"),
+            input: obj(json!({}), &[]),
+        },
+        Tool {
+            name: "get_sync_status",
+            description: "Progress of the running or last sync: `running`, `step`, `done`/`total`, `error`, `warning`.",
+            scope: SCOPE_READ,
+            route: Route::Get("/api/v1/sync"),
+            input: obj(json!({}), &[]),
+        },
+        Tool {
+            name: "get_coach_journal",
+            description: "Your own history: every message of the day published on the dashboard (`motd`) and the notes you \
+                          left yourself (`memo`), newest first. Read it before writing today's message to avoid repeating yourself.",
+            scope: SCOPE_READ,
+            route: Route::Get("/api/v1/journal"),
+            input: obj(
+                json!({
+                    "days": int("Window in days, default 14, max 365."),
+                    "kind": json!({ "type": "string", "enum": ["motd", "memo"] }),
+                }),
+                &[],
+            ),
+        },
+        Tool {
+            name: "get_events",
+            description: "The athlete's goals (races, events, tests) with `days_until` and priority A (main goal) / B / C. \
+                          Plan the build, taper and recovery around them.",
+            scope: SCOPE_READ,
+            route: Route::Get("/api/v1/events"),
+            input: obj(json!({ "from": date("Default today."), "to": date("Inclusive, default one year ahead.") }), &[]),
+        },
+        Tool {
+            name: "get_ftp_estimate",
+            description: "FTP implied by the best 20/30/60-minute powers of the last N days (x0.95 / x0.98 / x1.0) against \
+                          the current FTP. `suggested_ftp_w` appears only when the evidence is clearly above the current FTP.",
+            scope: SCOPE_READ,
+            route: Route::Get("/api/v1/ftp-estimate"),
+            input: obj(json!({ "days": int("Window in days, default 90, 14-365.") }), &[]),
         },
         Tool {
             name: "search_workouts",
@@ -350,6 +397,42 @@ fn tools() -> Vec<Tool> {
             scope: SCOPE_PROPOSE,
             route: Route::Post("/api/v1/planned/{id}/link"),
             input: obj(json!({ "id": int("Planned session id."), "activity_id": int("Activity id.") }), &["id", "activity_id"]),
+        },
+        Tool {
+            name: "add_journal_memo",
+            description: "Leave yourself a note for the next days (e.g. \"watch the knee, push threshold to Thursday\"). Not shown \
+                          on the dashboard; returned by get_coach_journal and the daily briefing.",
+            scope: SCOPE_PROPOSE,
+            route: Route::Post("/api/v1/journal"),
+            input: obj(json!({ "text": text("Max 1000 chars."), "author": text("Max 60 chars.") }), &["text"]),
+        },
+        Tool {
+            name: "add_event",
+            description: "Add a goal (today or later). The athlete can delete it from the dashboard. Ask before inventing one: \
+                          use it for events the athlete told you about.",
+            scope: SCOPE_PROPOSE,
+            route: Route::Post("/api/v1/events"),
+            input: obj(
+                json!({
+                    "date": date("Today or later."),
+                    "name": text("Max 100 chars."),
+                    "kind": json!({ "type": "string", "enum": ["course", "cyclosportive", "voyage", "test", "autre"] }),
+                    "priority": json!({ "type": "string", "enum": ["A", "B", "C"], "description": "A = main goal. Default B." }),
+                    "notes": text("Max 300 chars."),
+                }),
+                &["date", "name"],
+            ),
+        },
+        Tool {
+            name: "propose_ftp",
+            description: "Suggest a new FTP (within 15 % of the current one) with the evidence in `rationale` (e.g. a 20 min effort). \
+                          Nothing changes until the athlete accepts it on the dashboard; that recomputes TSS/IF/zones of the whole history.",
+            scope: SCOPE_PROPOSE,
+            route: Route::Post("/api/v1/ftp-proposals"),
+            input: obj(
+                json!({ "ftp_watts": int("Proposed FTP in W."), "rationale": text("Max 500 chars."), "author": text("Max 60 chars.") }),
+                &["ftp_watts", "rationale"],
+            ),
         },
         Tool {
             name: "set_coach_note",
@@ -750,6 +833,12 @@ mod tests {
     const PUBLIC: &str = include_str!("../../tests/fixtures/test_rsa_public.pem");
 
     async fn setup(scope: Scope) -> (axum::Router, sqlx::SqlitePool, String) {
+        setup_as(scope, "k").await
+    }
+
+    /// The rate limiter is process-wide and keyed by client: tests that make many
+    /// writes use their own key so they don't eat each other's quota.
+    async fn setup_as(scope: Scope, key: &str) -> (axum::Router, sqlx::SqlitePool, String) {
         let pool = SqlitePoolOptions::new().connect("sqlite::memory:").await.unwrap();
         crate::db::migrate(&pool).await.unwrap();
         crate::db::seed_athlete_config(
@@ -765,8 +854,8 @@ mod tests {
         )
         .await
         .unwrap();
-        add(&pool, "k", PUBLIC, scope).await.unwrap();
-        let token = mint_token(PRIVATE, "k", 60).unwrap();
+        add(&pool, key, PUBLIC, scope).await.unwrap();
+        let token = mint_token(PRIVATE, key, 60).unwrap();
         (api_router(AppState { pool: pool.clone() }), pool, token)
     }
 
@@ -906,7 +995,7 @@ mod tests {
 
     #[tokio::test]
     async fn mcp_agent_writes_bilans_links_sessions_and_reads_the_briefing() {
-        let (app, pool, token) = setup(Scope::Write).await;
+        let (app, pool, token) = setup_as(Scope::Write, "agent-bilans").await;
         let step = r#"{"type":"interval","duration":{"type":"time","value":"60min"},"target":{"type":"ftp_pct_range","low":65,"high":65}}"#;
         let steps = format!(r#"{{"name":"Z2","steps":[{step}]}}"#);
         let now = chrono::Utc::now();
@@ -974,6 +1063,86 @@ mod tests {
         assert_eq!(structured(&again)["code"], "conflict");
         let (_, brief) = rpc(&app, Some(&token), call_tool(11, "get_daily_briefing", json!({}))).await;
         assert!(structured(&brief)["missed_sessions"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mcp_journal_events_and_ftp_proposals() {
+        let (app, pool, token) = setup_as(Scope::Write, "agent-journal").await;
+        let structured = |v: &Value| v["result"]["structuredContent"].clone();
+        let day = |ahead: i64| (chrono::Utc::now().date_naive() + chrono::Duration::days(ahead)).to_string();
+
+        // Journal: each published message is kept, memos are private notes.
+        for (i, m) in ["Semaine douce", "Reprise du seuil"].iter().enumerate() {
+            rpc(&app, Some(&token), call_tool(i as i64, "set_coach_note", json!({ "message": m, "author": "coach" }))).await;
+        }
+        let (_, memo) = rpc(&app, Some(&token), call_tool(3, "add_journal_memo", json!({ "text": "Surveiller le genou", "author": "coach" }))).await;
+        assert_eq!(memo["result"]["isError"], false, "{memo}");
+        let (_, all) = rpc(&app, Some(&token), call_tool(4, "get_coach_journal", json!({}))).await;
+        let all = structured(&all);
+        let kinds: Vec<&str> = all["entries"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["memo", "motd", "motd"], "newest first");
+        let (_, memos) = rpc(&app, Some(&token), call_tool(5, "get_coach_journal", json!({ "kind": "memo" }))).await;
+        assert_eq!(structured(&memos)["count"], 1);
+        let (_, bad_kind) = rpc(&app, Some(&token), call_tool(6, "get_coach_journal", json!({ "kind": "x" }))).await;
+        assert_eq!(structured(&bad_kind)["code"], "invalid_argument");
+        // Clearing the note does not erase history.
+        rpc(&app, Some(&token), call_tool(7, "set_coach_note", json!({ "message": "" }))).await;
+        let (_, still) = rpc(&app, Some(&token), call_tool(8, "get_coach_journal", json!({}))).await;
+        assert_eq!(structured(&still)["count"], 3);
+
+        // Events.
+        let (_, ev) = rpc(&app, Some(&token), call_tool(9, "add_event", json!({ "date": day(30), "name": "Cyclo de printemps", "priority": "A", "kind": "cyclosportive" }))).await;
+        assert_eq!(ev["result"]["isError"], false, "{ev}");
+        assert_eq!(structured(&ev)["days_until"], 30);
+        let (_, past) = rpc(&app, Some(&token), call_tool(10, "add_event", json!({ "date": day(-1), "name": "Hier" }))).await;
+        assert_eq!(structured(&past)["code"], "invalid_argument");
+        let (_, dup) = rpc(&app, Some(&token), call_tool(11, "add_event", json!({ "date": day(30), "name": "Cyclo de printemps" }))).await;
+        assert_eq!(structured(&dup)["code"], "conflict");
+        let (_, list) = rpc(&app, Some(&token), call_tool(12, "get_events", json!({}))).await;
+        assert_eq!(structured(&list)["events"][0]["priority"], "A");
+
+        // FTP: estimated from the best 20 minutes, proposed (never applied), newest proposal wins.
+        sqlx::query("INSERT INTO activities (id, started_at, duration_s, distance_m, elevation_gain_m, sport_type) VALUES (1, ?, 3600, 30000, 100, 'Ride')")
+            .bind(format!("{}T08:00:00Z", day(-3)))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO activity_bests (activity_id, kind, key, value) VALUES (1, 'power', 1200, 240)").execute(&pool).await.unwrap();
+        let (_, est) = rpc(&app, Some(&token), call_tool(13, "get_ftp_estimate", json!({}))).await;
+        assert_eq!(structured(&est)["suggested_ftp_w"], 228.0, "{est}");
+        let (_, p1) = rpc(&app, Some(&token), call_tool(14, "propose_ftp", json!({ "ftp_watts": 225, "rationale": "20 min à 240 W", "author": "coach" }))).await;
+        assert_eq!(structured(&p1)["status"], "proposed", "{p1}");
+        let (_, p2) = rpc(&app, Some(&token), call_tool(15, "propose_ftp", json!({ "ftp_watts": 228, "rationale": "idem" }))).await;
+        let (_, same) = rpc(&app, Some(&token), call_tool(16, "propose_ftp", json!({ "ftp_watts": 200, "rationale": "r" }))).await;
+        assert_eq!(structured(&same)["code"], "invalid_argument");
+        let (_, wild) = rpc(&app, Some(&token), call_tool(17, "propose_ftp", json!({ "ftp_watts": 300, "rationale": "r" }))).await;
+        assert_eq!(structured(&wild)["code"], "invalid_argument");
+        let ftp: i64 = sqlx::query_scalar("SELECT ftp_watts FROM athlete_config WHERE id = 1").fetch_one(&pool).await.unwrap();
+        assert_eq!(ftp, 200, "a proposal never changes the FTP by itself");
+
+        // The briefing carries all of it.
+        let (_, brief) = rpc(&app, Some(&token), call_tool(18, "get_daily_briefing", json!({}))).await;
+        let b = structured(&brief);
+        assert_eq!(b["ftp"]["pending_proposal"]["id"], structured(&p2)["id"], "{b}");
+        assert_eq!(b["events"][0]["name"], "Cyclo de printemps");
+        assert_eq!(b["journal"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn mcp_agent_can_trigger_and_follow_a_sync() {
+        let (app, _, token) = setup_as(Scope::Write, "agent-sync").await;
+        let (_, run) = rpc(&app, Some(&token), call_tool(1, "sync_activities", json!({}))).await;
+        assert_eq!(run["result"]["isError"], false, "{run}");
+        assert!(run["result"]["structuredContent"]["started"].is_boolean());
+        let (_, st) = rpc(&app, Some(&token), call_tool(2, "get_sync_status", json!({}))).await;
+        assert!(st["result"]["structuredContent"]["running"].is_boolean(), "{st}");
+
+        // A read-only key can follow a sync but not start one.
+        let (app, _, read) = setup(Scope::Read).await;
+        let (_, denied) = rpc(&app, Some(&read), call_tool(3, "sync_activities", json!({}))).await;
+        assert_eq!(denied["result"]["isError"], true);
+        let (_, ok) = rpc(&app, Some(&read), call_tool(4, "get_sync_status", json!({}))).await;
+        assert_eq!(ok["result"]["isError"], false, "{ok}");
     }
 
     #[tokio::test]

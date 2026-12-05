@@ -106,15 +106,17 @@ pub(super) enum Nav {
     Stats,
     Segments,
     Route,
+    Coach,
     Settings,
 }
 
-const NAV_ITEMS: [(Nav, &str, &str); 6] = [
+const NAV_ITEMS: [(Nav, &str, &str); 7] = [
     (Nav::Home, "/", "Tableau de bord"),
     (Nav::Workouts, "/workouts", "Séances"),
     (Nav::Stats, "/stats", "Statistiques"),
     (Nav::Segments, "/segments", "Segments"),
     (Nav::Route, "/route", "Itinéraire"),
+    (Nav::Coach, "/coach", "Coach"),
     (Nav::Settings, "/settings", "Paramètres"),
 ];
 

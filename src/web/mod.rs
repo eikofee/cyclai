@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod coach;
 mod detail;
 pub(crate) mod format;
 mod import;
@@ -74,6 +75,11 @@ pub async fn serve(pool: SqlitePool, bind: &str) -> anyhow::Result<()> {
         .route("/import", post(import::import_activity))
         .route("/route", get(route::page).post(route::analyze))
         .route("/stats", get(stats::page))
+        .route("/coach", get(coach::page))
+        .route("/coach/events", post(coach::event_create))
+        .route("/coach/events/{id}/delete", post(coach::event_delete))
+        .route("/coach/ftp/{id}/accept", post(coach::ftp_accept))
+        .route("/coach/ftp/{id}/reject", post(coach::ftp_reject))
         .route("/segments", get(segments::page))
         .route("/segments/import", post(segments::import))
         .route("/segments/{id}/delete", post(segments::delete))
@@ -146,6 +152,11 @@ fn api_routes() -> Router<AppState> {
         .route("/api/v1/power-bests", get(api::power_bests))
         .route("/api/v1/briefing", get(api::briefing))
         .route("/api/v1/planned/{id}/link", post(api::planned_link))
+        .route("/api/v1/sync", get(api::sync_get).post(api::sync_post))
+        .route("/api/v1/journal", get(api::journal_get).post(api::journal_post))
+        .route("/api/v1/events", get(api::events_get).post(api::events_post))
+        .route("/api/v1/ftp-estimate", get(api::ftp_estimate))
+        .route("/api/v1/ftp-proposals", get(api::ftp_proposals_get).post(api::ftp_proposal_post))
         .route("/api/v1/workouts", get(api::workouts))
         .route("/api/v1/workouts/categories", get(api::workout_categories))
         .route("/api/v1/workouts/{id}", get(api::workout))
@@ -1136,7 +1147,7 @@ document.querySelectorAll('.activity-body .bilan:not(.pending)').forEach(functio
     );
 
     layout::Page::new("", layout::Nav::Home, &body)
-        .css(&format!("{}{}{}", workout_chart::CHART_CSS, SYNC_STATUS_CSS, COACH_NOTE_CSS))
+        .css(&format!("{}{}{}{}", workout_chart::CHART_CSS, SYNC_STATUS_CSS, COACH_NOTE_CSS, coach::CSS))
         .head(&format!(r#"<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>{}"#, workout_chart::CHART_JS))
         .render()
 }
@@ -1238,7 +1249,7 @@ async fn dashboard(State(state): State<AppState>) -> Html<String> {
         &calendar_activities,
         &calendar_planned,
         &load_chart_json(&state.pool).await,
-        &coach_note_html(&state.pool).await,
+        &format!("{}{}", coach_note_html(&state.pool).await, coach::pending_ftp_card(&state.pool).await),
     ))
 }
 

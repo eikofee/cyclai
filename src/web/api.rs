@@ -1417,6 +1417,12 @@ pub(super) async fn coach_note_put(State(state): State<AppState>, Json(req): Jso
     .bind(&author)
     .execute(&state.pool)
     .await?;
+    // The dashboard keeps only the latest note; the journal keeps them all.
+    sqlx::query("INSERT INTO coach_journal (kind, text, author) VALUES ('motd', ?, ?)")
+        .bind(message)
+        .bind(&author)
+        .execute(&state.pool)
+        .await?;
     coach_note_get(State(state)).await
 }
 
@@ -1888,7 +1894,8 @@ pub(super) async fn power_bests(State(state): State<AppState>, Query(q): Query<P
 /// one call: profile and form, last 14 days of load, last week's activities
 /// (with plan link and whether they have a bilan), activities still without a
 /// bilan, the calendar around today (missed / awaiting-validation sessions
-/// called out), recent power bests, check-ins, availability, current coach note.
+/// called out), recent power bests, check-ins, availability, current coach note,
+/// the coach journal (7 days), upcoming events and the FTP estimate / pending proposal.
 pub(super) async fn briefing(State(state): State<AppState>) -> ApiResult {
     let today = chrono::Utc::now().date_naive();
     crate::planned::reconcile(&state.pool, today).await?;
@@ -1908,6 +1915,14 @@ pub(super) async fn briefing(State(state): State<AppState>) -> ApiResult {
     let checkins = checkins(s(), Query(CheckinsQuery { from: Some(day(-7)), to: None })).await?.0;
     let availability = availability_get(s(), Query(AvailabilityQuery { from: None, to: Some(day(6)) })).await?.0;
     let coach_note = coach_note_get(s()).await?.0;
+    let journal = journal_get(s(), Query(JournalQuery { days: Some(7), kind: None })).await?.0;
+    let events = events_get(s(), Query(EventsQuery { from: None, to: Some(day(120)) })).await?.0;
+    let ftp_estimate = ftp_estimate(s(), Query(FtpEstimateQuery { days: None })).await?.0;
+    let ftp_proposals = ftp_proposals_get(s()).await?.0;
+    let ftp_pending = ftp_proposals["proposals"]
+        .as_array()
+        .and_then(|p| p.iter().find(|p| p["status"] == "proposed"))
+        .cloned();
 
     let today_s = today.to_string();
     let with_status = |pred: &dyn Fn(&str, &str) -> bool| -> Vec<Value> {
@@ -1935,5 +1950,296 @@ pub(super) async fn briefing(State(state): State<AppState>) -> ApiResult {
         "checkins": checkins["checkins"],
         "availability": availability["days"],
         "coach_note": coach_note,
+        "journal": journal["entries"],
+        "events": events["events"],
+        "ftp": { "estimate": ftp_estimate, "pending_proposal": ftp_pending },
     })))
+}
+
+// ---------------------------------------------------------------------------
+// Coach journal, events (goals) and FTP proposals
+// ---------------------------------------------------------------------------
+
+const JOURNAL_MAX_CHARS: usize = 1000;
+
+#[derive(Deserialize)]
+pub(super) struct JournalQuery {
+    days: Option<i64>,
+    /// `motd` (published messages) or `memo` (the agent's own notes); absent = both.
+    kind: Option<String>,
+}
+
+/// `GET /api/v1/journal?days=14&kind=memo` — what the coach said and noted
+/// lately (every dashboard message is copied here when published), newest first.
+/// `GET /api/v1/sync`: progress of the running (or last) sync.
+pub(super) async fn sync_get() -> ApiResult {
+    Ok(Json(json!(crate::sync::progress())))
+}
+
+/// `POST /api/v1/sync`: starts an incremental sync in the background (no-op if one
+/// is already running) and returns the current progress right away.
+pub(super) async fn sync_post(State(state): State<AppState>) -> ApiResult {
+    let already_running = crate::sync::progress().running;
+    crate::sync::spawn(state.pool.clone(), false);
+    let mut out = json!(crate::sync::progress());
+    out["started"] = json!(!already_running);
+    Ok(Json(out))
+}
+
+pub(super) async fn journal_get(State(state): State<AppState>, Query(q): Query<JournalQuery>) -> ApiResult {
+    let days = q.days.unwrap_or(14).clamp(1, 365);
+    let kind = match q.kind.as_deref() {
+        None => None,
+        Some(k @ ("motd" | "memo")) => Some(k),
+        Some(_) => return Err(ApiError(StatusCode::BAD_REQUEST, "`kind` must be motd or memo".to_string())),
+    };
+    let rows: Vec<(i64, String, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT id, kind, text, author, created_at FROM coach_journal \
+         WHERE created_at >= datetime('now', ?1) AND (?2 IS NULL OR kind = ?2) ORDER BY id DESC LIMIT 200",
+    )
+    .bind(format!("-{days} days"))
+    .bind(kind)
+    .fetch_all(&state.pool)
+    .await?;
+    let entries: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, kind, text, author, at)| json!({ "id": id, "kind": kind, "text": text, "author": author, "created_at": at }))
+        .collect();
+    Ok(Json(json!({ "days": days, "count": entries.len(), "entries": entries })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct JournalRequest {
+    text: String,
+    author: Option<String>,
+}
+
+/// `POST /api/v1/journal` — the agent leaves itself a note for the next days
+/// (a `memo`: not shown on the dashboard, returned by the briefing).
+pub(super) async fn journal_post(State(state): State<AppState>, Json(req): Json<JournalRequest>) -> ApiResult {
+    let text = req.text.trim();
+    if text.is_empty() || text.chars().count() > JOURNAL_MAX_CHARS {
+        return Err(ApiError(StatusCode::BAD_REQUEST, format!("`text` must be 1 to {JOURNAL_MAX_CHARS} characters")));
+    }
+    let author = clean_author(req.author.as_deref());
+    let id = sqlx::query("INSERT INTO coach_journal (kind, text, author) VALUES ('memo', ?, ?)")
+        .bind(text)
+        .bind(&author)
+        .execute(&state.pool)
+        .await?
+        .last_insert_rowid();
+    Ok(Json(json!({ "id": id, "kind": "memo", "text": text, "author": author })))
+}
+
+fn clean_author(author: Option<&str>) -> Option<String> {
+    author.map(str::trim).filter(|a| !a.is_empty()).map(|a| a.chars().take(60).collect())
+}
+
+const EVENT_KINDS: [&str; 5] = ["course", "cyclosportive", "voyage", "test", "autre"];
+
+#[derive(Deserialize)]
+pub(super) struct EventsQuery {
+    from: Option<String>,
+    to: Option<String>,
+}
+
+/// `GET /api/v1/events?from=&to=` — goals with `from <= date <= to`, soonest
+/// first (default: today to a year ahead), each with `days_until`.
+pub(super) async fn events_get(State(state): State<AppState>, Query(q): Query<EventsQuery>) -> ApiResult {
+    let today = chrono::Utc::now().date_naive();
+    let parse = |v: &Option<String>, name: &str, default: chrono::NaiveDate| match v {
+        None => Ok(default),
+        Some(s) => crate::planned::parse_date(s)
+            .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, format!("`{name}` must be a YYYY-MM-DD date"))),
+    };
+    let from = parse(&q.from, "from", today)?;
+    let to = parse(&q.to, "to", today + chrono::Duration::days(365))?;
+    let rows: Vec<(i64, String, String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, date, name, kind, priority, notes FROM events WHERE date >= ? AND date <= ? ORDER BY date, id",
+    )
+    .bind(from.to_string())
+    .bind(to.to_string())
+    .fetch_all(&state.pool)
+    .await?;
+    let events: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, date, name, kind, priority, notes)| {
+            let days_until = crate::planned::parse_date(&date).map(|d| (d - today).num_days());
+            json!({ "id": id, "date": date, "days_until": days_until, "name": name, "kind": kind, "priority": priority, "notes": notes })
+        })
+        .collect();
+    Ok(Json(json!({ "from": from.to_string(), "to": to.to_string(), "count": events.len(), "events": events })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct EventRequest {
+    date: String,
+    name: String,
+    kind: Option<String>,
+    /// `A` (main goal), `B` or `C`; default `B`.
+    priority: Option<String>,
+    notes: Option<String>,
+}
+
+/// `POST /api/v1/events` — add a goal (today or later). Events are removed by
+/// the athlete only, from the dashboard.
+pub(super) async fn events_post(State(state): State<AppState>, Json(req): Json<EventRequest>) -> ApiResult {
+    let bad = |m: &str| ApiError(StatusCode::BAD_REQUEST, m.to_string());
+    let today = chrono::Utc::now().date_naive();
+    let date = crate::planned::parse_date(&req.date).ok_or_else(|| bad("`date` must be a YYYY-MM-DD date"))?;
+    if date < today {
+        return Err(bad("`date` must be today or later"));
+    }
+    let name = req.name.trim();
+    if name.is_empty() || name.chars().count() > 100 {
+        return Err(bad("`name` must be 1 to 100 characters"));
+    }
+    let kind = req.kind.as_deref().unwrap_or("course");
+    if !EVENT_KINDS.contains(&kind) {
+        return Err(bad("`kind` must be course, cyclosportive, voyage, test or autre"));
+    }
+    let priority = req.priority.as_deref().unwrap_or("B");
+    if !matches!(priority, "A" | "B" | "C") {
+        return Err(bad("`priority` must be A, B or C"));
+    }
+    let notes = req.notes.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    if notes.is_some_and(|n| n.chars().count() > 300) {
+        return Err(bad("`notes` is limited to 300 characters"));
+    }
+    let existing: Option<i64> = sqlx::query_scalar("SELECT id FROM events WHERE date = ? AND name = ?")
+        .bind(date.to_string())
+        .bind(name)
+        .fetch_optional(&state.pool)
+        .await?;
+    if let Some(id) = existing {
+        return Err(ApiError(StatusCode::CONFLICT, format!("event {id} already exists on that date with that name")));
+    }
+    let id = sqlx::query("INSERT INTO events (date, name, kind, priority, notes, source) VALUES (?, ?, ?, ?, ?, 'api')")
+        .bind(date.to_string())
+        .bind(name)
+        .bind(kind)
+        .bind(priority)
+        .bind(notes)
+        .execute(&state.pool)
+        .await?
+        .last_insert_rowid();
+    Ok(Json(json!({
+        "id": id, "date": date.to_string(), "days_until": (date - today).num_days(),
+        "name": name, "kind": kind, "priority": priority, "notes": notes,
+    })))
+}
+
+/// (benchmark duration in s, share of that power an athlete can hold for an hour)
+const FTP_FACTORS: [(i64, f64); 3] = [(1200, 0.95), (1800, 0.98), (3600, 1.0)];
+
+#[derive(Deserialize, Default)]
+pub(super) struct FtpEstimateQuery {
+    days: Option<i64>,
+}
+
+/// `GET /api/v1/ftp-estimate?days=90` — FTP implied by the best 20 / 30 / 60
+/// minute powers of the window (×0.95 / ×0.98 / ×1.0). A missing hard effort
+/// proves nothing, so `suggested_ftp_w` is only given when the evidence is at
+/// least 3 % (and 3 W) above the current FTP; lowering it stays a judgement call.
+pub(super) async fn ftp_estimate(State(state): State<AppState>, Query(q): Query<FtpEstimateQuery>) -> ApiResult {
+    let days = q.days.unwrap_or(90).clamp(14, 365);
+    let since = days_ago(days - 1);
+    let current: i64 = sqlx::query_scalar("SELECT ftp_watts FROM athlete_config WHERE id = 1")
+        .fetch_one(&state.pool)
+        .await?;
+    let mut estimates = Vec::new();
+    let mut best_estimate = 0.0f64;
+    for (secs, factor) in FTP_FACTORS {
+        let row: Option<(f64, i64, String)> = sqlx::query_as(
+            "SELECT b.value, b.activity_id, a.started_at FROM activity_bests b JOIN activities a ON a.id = b.activity_id \
+             WHERE b.kind = 'power' AND b.key = ? AND a.started_at >= ? ORDER BY b.value DESC LIMIT 1",
+        )
+        .bind(secs)
+        .bind(&since)
+        .fetch_optional(&state.pool)
+        .await?;
+        if let Some((watts, activity_id, at)) = row {
+            let estimate = (watts * factor).round();
+            best_estimate = best_estimate.max(estimate);
+            estimates.push(json!({
+                "duration_s": secs, "best_power_w": round(watts, 0), "factor": factor,
+                "ftp_estimate_w": estimate, "activity_id": activity_id, "date": at.get(..10),
+            }));
+        }
+    }
+    let raise = best_estimate >= current as f64 * 1.03 && best_estimate >= current as f64 + 3.0;
+    Ok(Json(json!({
+        "days": days,
+        "current_ftp_w": current,
+        "estimates": estimates,
+        "best_estimate_w": (best_estimate > 0.0).then_some(best_estimate),
+        "suggested_ftp_w": raise.then_some(best_estimate),
+    })))
+}
+
+fn ftp_proposal_json(row: (i64, i64, i64, String, Option<String>, String, String, Option<String>)) -> Value {
+    let (id, ftp, previous, rationale, author, status, created_at, decided_at) = row;
+    json!({
+        "id": id, "ftp_watts": ftp, "previous_ftp_w": previous, "rationale": rationale, "author": author,
+        "status": status, "created_at": created_at, "decided_at": decided_at,
+    })
+}
+
+const FTP_PROPOSAL_COLUMNS: &str = "id, ftp_watts, previous_ftp, rationale, author, status, created_at, decided_at";
+
+/// `GET /api/v1/ftp-proposals` — the last 10 proposals and what the athlete decided.
+pub(super) async fn ftp_proposals_get(State(state): State<AppState>) -> ApiResult {
+    let rows: Vec<(i64, i64, i64, String, Option<String>, String, String, Option<String>)> =
+        sqlx::query_as(&format!("SELECT {FTP_PROPOSAL_COLUMNS} FROM ftp_proposals ORDER BY id DESC LIMIT 10"))
+            .fetch_all(&state.pool)
+            .await?;
+    let items: Vec<Value> = rows.into_iter().map(ftp_proposal_json).collect();
+    Ok(Json(json!({ "count": items.len(), "proposals": items })))
+}
+
+#[derive(Deserialize)]
+pub(super) struct FtpProposalRequest {
+    ftp_watts: i64,
+    rationale: String,
+    author: Option<String>,
+}
+
+/// `POST /api/v1/ftp-proposals` — suggest a new FTP. Nothing changes until the
+/// athlete accepts it on the dashboard (which recomputes the whole history).
+/// Within ±15 % of the current FTP; a newer proposal supersedes a pending one.
+pub(super) async fn ftp_proposal_post(State(state): State<AppState>, Json(req): Json<FtpProposalRequest>) -> ApiResult {
+    let bad = |m: String| ApiError(StatusCode::BAD_REQUEST, m);
+    let rationale = req.rationale.trim();
+    if rationale.is_empty() || rationale.chars().count() > 500 {
+        return Err(bad("`rationale` must be 1 to 500 characters".to_string()));
+    }
+    let current: i64 = sqlx::query_scalar("SELECT ftp_watts FROM athlete_config WHERE id = 1")
+        .fetch_one(&state.pool)
+        .await?;
+    if req.ftp_watts == current {
+        return Err(bad(format!("`ftp_watts` is already the current FTP ({current} W)")));
+    }
+    let (lo, hi) = ((current as f64 * 0.85).ceil() as i64, (current as f64 * 1.15).floor() as i64);
+    if req.ftp_watts < lo.max(50) || req.ftp_watts > hi.min(600) {
+        return Err(bad(format!("`ftp_watts` must stay within 15 % of the current FTP ({lo}-{hi} W)")));
+    }
+    let author = clean_author(req.author.as_deref());
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE ftp_proposals SET status = 'superseded', decided_at = datetime('now') WHERE status = 'proposed'")
+        .execute(&mut *tx)
+        .await?;
+    let id = sqlx::query("INSERT INTO ftp_proposals (ftp_watts, previous_ftp, rationale, author) VALUES (?, ?, ?, ?)")
+        .bind(req.ftp_watts)
+        .bind(current)
+        .bind(rationale)
+        .bind(&author)
+        .execute(&mut *tx)
+        .await?
+        .last_insert_rowid();
+    tx.commit().await?;
+    let row = sqlx::query_as(&format!("SELECT {FTP_PROPOSAL_COLUMNS} FROM ftp_proposals WHERE id = ?"))
+        .bind(id)
+        .fetch_one(&state.pool)
+        .await?;
+    Ok(Json(ftp_proposal_json(row)))
 }

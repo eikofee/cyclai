@@ -36,7 +36,7 @@ cyclai oauth set-refresh-days 90   # inactivité maximale avant ré-autorisation
 | Scope | Donne accès à |
 |---|---|
 | `cyclai:read` | tout ce qui lit ou simule |
-| `cyclai:propose` | `propose_session`, `set_availability`, `mark_session_skipped`, `log_checkin`, `set_coach_note`, `set_activity_bilan`, `link_activity_to_session` |
+| `cyclai:propose` | `propose_session`, `set_availability`, `mark_session_skipped`, `log_checkin`, `set_coach_note`, `set_activity_bilan`, `link_activity_to_session`, `add_journal_memo`, `add_event`, `propose_ftp` |
 
 `tools/list` ne montre que les outils autorisés par les scopes du jeton.
 
@@ -56,6 +56,14 @@ cyclai oauth set-refresh-days 90   # inactivité maximale avant ré-autorisation
 | `project_load` | read | Simulation de charge et violations (n'écrit rien) |
 | `get_daily_briefing` | read | Point du jour en un appel : forme, sorties récentes, sorties sans bilan, séances manquées, calendrier, records de puissance, check-ins, note |
 | `get_power_bests` | read | Meilleures puissances 15 s – 60 min : fenêtre récente, fenêtre précédente, tout temps |
+| `get_coach_journal` | read | Historique des messages du jour et des notes de l'agent |
+| `get_events` | read | Objectifs à venir (`days_until`, priorité A/B/C) |
+| `get_ftp_estimate` | read | FTP impliqué par les meilleurs 20/30/60 min, comparé au FTP actuel |
+| `get_sync_status` | read | Avancement de la synchronisation en cours (ou de la dernière) |
+| `sync_activities` | propose | Lance une synchronisation incrémentale en arrière-plan (sans effet si une est déjà en cours) ; suivre avec `get_sync_status` |
+| `add_journal_memo` | propose | Note pour soi-même, relue les jours suivants |
+| `add_event` | propose | Ajoute un objectif (l'utilisateur peut le supprimer) |
+| `propose_ftp` | propose | Propose un FTP ; l'utilisateur l'applique ou le refuse |
 | `set_activity_bilan` | propose | Écrit (ou remplace) le bilan d'une sortie, signé par `author` |
 | `link_activity_to_session` | propose | Rattache une sortie à une séance que le rapprochement automatique a ratée |
 | `propose_session` | propose | Propose une séance (`workout_id` ou `free_ride_budget`, avec jusqu'à 3 `alternatives`) ; statut `proposed` |
@@ -70,11 +78,13 @@ Chaque outil appelle en interne la route `/api/v1` correspondante : mêmes valid
 
 CyclAI ne planifie rien : c'est l'agent qui décide quand regarder. Exemple de consigne à programmer une fois par jour côté Claude (tâche planifiée, avec le connecteur CyclAI) :
 
+> 0. `sync_activities`, puis `get_sync_status` jusqu'à `running: false` (si `error` est présent, continue avec les données déjà en base et signale-le dans ta note).
 > 1. `get_daily_briefing`.
 > 2. Pour chaque sortie de `activities_without_bilan` : `get_activity`, puis `set_activity_bilan` (2-4 phrases, `author` = ton nom). Compare avec `planned.comparison` quand la sortie était prévue ; si elle ne l'était pas, dis-le.
 > 3. Pour chaque entrée de `missed_sessions` : si une sortie récente non prévue correspond (`planned_id` nul, jour proche), `link_activity_to_session` ; sinon `mark_session_skipped`.
 > 4. Évalue la forme (TSB, CTL, check-ins, tendance `power_bests`) et les séances à venir ; au besoin `propose_session`.
-> 5. Termine par `set_coach_note` : un message du jour court (1000 caractères max) : où en est la forme, ce qui est prévu, un conseil.
+> 4bis. Relis `journal` (ne te répète pas) et `events` : une échéance proche change la donne (montée en charge, affûtage, récupération). Si `ftp.estimate.suggested_ftp_w` est présent et qu'aucune proposition n'est en attente, `propose_ftp` avec les efforts comme justification.
+> 5. Laisse-toi une note avec `add_journal_memo` si quelque chose doit être suivi demain, puis termine par `set_coach_note` : un message du jour court (1000 caractères max) : où en est la forme, ce qui est prévu, un conseil.
 
 Le bilan écrit par l'agent remplace celui du bouton « Générer le bilan » (et inversement) ; l'utilisateur garde la main : propositions à valider, règles dures appliquées côté serveur, aucune suppression.
 

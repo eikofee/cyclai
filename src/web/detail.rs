@@ -27,6 +27,7 @@ struct ActivityDetailRow {
     zone6_s: i64,
     zone7_s: i64,
     bilan: Option<String>,
+    bilan_author: Option<String>,
     streams_json: Option<String>,
     user_context: Option<String>,
     description: Option<String>,
@@ -50,6 +51,7 @@ struct ActivityDetail {
     intensity_factor: Option<f64>,
     zone_secs: [i64; 7],
     bilan: Option<String>,
+    bilan_author: Option<String>,
     streams_json: Option<String>,
     user_context: Option<String>,
     description: Option<String>,
@@ -93,7 +95,7 @@ async fn fetch_activity(pool: &SqlitePool, id: i64) -> anyhow::Result<Option<Act
         SELECT a.sport_type, a.started_at, a.distance_m, a.duration_s, a.elevation_gain_m,
                a.avg_power_w, a.normalized_power_w, a.avg_hr, a.max_hr, a.tss, a.intensity_factor,
                a.zone1_s, a.zone2_s, a.zone3_s, a.zone4_s, a.zone5_s, a.zone6_s, a.zone7_s,
-               b.text AS bilan, s.streams_json, a.user_context, a.description, a.source, a.external_id
+               b.text AS bilan, b.author AS bilan_author, s.streams_json, a.user_context, a.description, a.source, a.external_id
         FROM activities a
         LEFT JOIN activity_bilans b ON b.activity_id = a.id
         LEFT JOIN activity_streams s ON s.activity_id = a.id
@@ -120,6 +122,7 @@ async fn fetch_activity(pool: &SqlitePool, id: i64) -> anyhow::Result<Option<Act
         intensity_factor: r.intensity_factor,
         zone_secs: [r.zone1_s, r.zone2_s, r.zone3_s, r.zone4_s, r.zone5_s, r.zone6_s, r.zone7_s],
         bilan: r.bilan,
+        bilan_author: r.bilan_author,
         streams_json: r.streams_json,
         user_context: r.user_context,
         description: r.description,
@@ -1177,6 +1180,12 @@ pub async fn activity_detail(
         .as_deref()
         .map(|t| format!("<p class=\"bilan\">{}</p>", annotate_acronyms(&escape_html(t))))
         .unwrap_or_default();
+    let bilan_html = match activity.bilan_author.as_deref() {
+        Some(author) if !bilan_html.is_empty() => {
+            format!("{bilan_html}<p class=\"hint bilan-author\">Bilan rédigé par {}</p>", escape_html(author))
+        }
+        _ => bilan_html,
+    };
 
     let has_api_key = crate::settings::fetch(&state.pool).await.map(|s| s.has_llm_key()).unwrap_or(false);
     let llm_notice_html = llm_notice(has_api_key, q.warn.as_deref());

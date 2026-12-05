@@ -80,6 +80,11 @@ Exposition avec Tailscale : [`deploy/tailscale-serve.json`](deploy/tailscale-ser
 | GET | [`/api/v1/power-bests`](#agent-et-routine-quotidienne) | Meilleures puissances par durée (fenêtre, fenêtre précédente, tout temps) |
 | PUT | [`/api/v1/activities/{id}/bilan`](#agent-et-routine-quotidienne) | Écrire / remplacer le bilan d'une sortie |
 | POST | [`/api/v1/planned/{id}/link`](#agent-et-routine-quotidienne) | Rattacher une sortie à une séance planifiée |
+| GET / POST | `/api/v1/sync` | Avancement de la synchronisation / lancer une synchronisation incrémentale (arrière-plan, renvoie `started`) |
+| GET / POST | [`/api/v1/journal`](#journal-objectifs-et-ftp) | Journal du coach : messages publiés et notes de l'agent |
+| GET / POST | [`/api/v1/events`](#journal-objectifs-et-ftp) | Objectifs (courses, échéances) |
+| GET | [`/api/v1/ftp-estimate`](#journal-objectifs-et-ftp) | FTP estimé d'après les meilleurs efforts |
+| GET / POST | [`/api/v1/ftp-proposals`](#journal-objectifs-et-ftp) | Proposer un FTP (l'utilisateur l'applique) |
 | GET | [`/api/v1/planned`](#get-apiv1planned) | Séances planifiées |
 | POST | [`/api/v1/planned`](#post-apiv1planned) | Planifier une séance |
 | DELETE | [`/api/v1/planned/{id}`](#delete-apiv1plannedid) | Retirer une séance du calendrier |
@@ -376,6 +381,13 @@ Ces routes permettent à un agent IA externe de piloter le point quotidien (Cycl
 - `PUT /api/v1/activities/{id}/bilan` avec `{"text": "...", "author": "coach"}` : écrit le bilan (1 à 1500 caractères, remplace l'existant, comme « Régénérer le bilan »). `author` est facultatif (60 car. max) ; `404` si la sortie n'existe pas.
 - `POST /api/v1/planned/{id}/link` avec `{"activity_id": 42}` : pour une séance que le rapprochement automatique (même jour, même sport) n'a pas appariée, par exemple faite avec un jour de retard. La séance (`planned`, `confirmed` ou `proposed`) passe à `done`. `409` si l'activité est déjà rattachée ou si le statut ne le permet pas. Rien ne se supprime.
 - Le message du jour (MotD) reste `PUT /api/v1/coach-note`.
+- Le briefing contient aussi `journal` (7 jours), `events` (120 jours) et `ftp` (`estimate` + `pending_proposal`).
+
+## Journal, objectifs et FTP
+
+- **Journal** : `GET /api/v1/journal?days=14&kind=motd|memo` (défaut 14 jours, 365 max) renvoie, du plus récent au plus ancien, chaque message du jour publié par `PUT /coach-note` (`motd`, conservé même si la note est effacée) et les notes que l'agent se laisse (`memo`). `POST /api/v1/journal` avec `{"text": "...", "author": "coach"}` ajoute un `memo` (1000 caractères max ; pas affiché sur le tableau de bord). Tout est visible dans la page **Coach**.
+- **Objectifs** : `GET /api/v1/events?from=&to=` (défaut : aujourd'hui + 1 an) donne `date`, `days_until`, `name`, `kind` (`course`, `cyclosportive`, `voyage`, `test`, `autre`), `priority` (`A` objectif principal, `B`, `C`) et `notes`. `POST /api/v1/events` crée un objectif (date aujourd'hui ou plus tard ; `409` si même nom le même jour). Pas de suppression par l'API : l'utilisateur supprime depuis la page **Coach**, où il peut aussi en ajouter.
+- **FTP** : `GET /api/v1/ftp-estimate?days=90` donne, pour les meilleures puissances de 20 / 30 / 60 min, le FTP impliqué (× 0,95 / 0,98 / 1,0). `suggested_ftp_w` n'apparaît que si l'estimation dépasse le FTP actuel d'au moins 3 % (et 3 W) : l'absence d'effort maximal ne prouve pas une baisse. `POST /api/v1/ftp-proposals` avec `{"ftp_watts": 228, "rationale": "...", "author": "coach"}` propose un FTP à ±15 % de l'actuel ; une nouvelle proposition remplace celle en attente. **Rien ne change tant que l'utilisateur n'a pas cliqué « Appliquer »** (carte sur le tableau de bord ou page Coach), ce qui recalcule TSS, IF et zones de tout l'historique. `GET /api/v1/ftp-proposals` liste les 10 dernières et leur issue.
 
 ## Coach note
 
